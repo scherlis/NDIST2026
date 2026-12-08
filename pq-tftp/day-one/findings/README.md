@@ -19,6 +19,8 @@ A first pass at the red team's task in [`../README.md`](../README.md): compare `
 | [`RFCServer.cry`](RFCServer.cry) | An executable server model written from RFC 1350 and RFC 1123 §4.2.3, with eleven properties from the RFC text |
 | [`Compare.cry`](Compare.cry) | Runs the day-one model and the RFC model side by side and classifies every difference |
 | [`rfc-vs-dayone.md`](rfc-vs-dayone.md) | What that comparison found, and what it says about each row of `comparison.md` |
+| [`traces.md`](traces.md) | Both models run against the 12 F1 traces in their scope: an independent check |
+| [`run-traces.py`](run-traces.py), [`TraceRun.cry`](TraceRun.cry) | The harness: `python3 run-traces.py`, with `cryptol` on the PATH |
 
 ## Running them
 
