@@ -1,0 +1,62 @@
+---
+title: TFTP server state machine, from RFC 1350 (§§2, 4, 6, 7) and RFC 1123 §4.2.3 only
+---
+stateDiagram-v2
+    direction LR
+
+    [*] --> Idle
+    state "Idle (listening on port 69)" as Idle
+
+    %% Requests (§4, §2, §7)
+    Idle --> Idle: RRQ or WRQ refused / ERROR, no transfer [1350 §2, §7]
+    Idle --> WaitAck: RRQ granted, block 1 full / DATA 1, new TID [1350 §4]
+    Idle --> WaitFinalAck: RRQ granted, file < 512 bytes / DATA 1 (short) [1350 §2, §6]
+    Idle --> WaitData: WRQ granted / ACK 0, new TID [1350 §4]
+
+    %% ---- Read: the server is the DATA sender ----
+    state "WaitAck n (read: DATA n sent, full)" as WaitAck
+    WaitAck --> WaitAck: ACK n, next block full / DATA n+1 [1350 §2]
+    WaitAck --> WaitFinalAck: ACK n, next block short / DATA n+1 (short) [1350 §2, §6]
+    WaitAck --> WaitAck: duplicate ACK n-1 / no action [1123 §4.2.3.1 MUST]
+    WaitAck --> WaitAck: timeout, retries left / resend DATA n, backoff [1350 §2; 1123 §4.2.3.2]
+
+    state "WaitFinalAck n (read: short DATA n sent)" as WaitFinalAck
+    WaitFinalAck --> Completed: ACK n [1350 §6]
+    WaitFinalAck --> WaitFinalAck: duplicate ACK n-1 / no action [1123 §4.2.3.1]
+    WaitFinalAck --> WaitFinalAck: timeout, retries left / resend DATA n [1350 §6]
+    WaitFinalAck --> GaveUp: timeout, no retries left [1350 §6]
+
+    %% ---- Write: the server is the DATA receiver ----
+    state "WaitData n (write: ACK n-1 sent)" as WaitData
+    WaitData --> WaitData: DATA n full / ACK n [1350 §2, §4]
+    WaitData --> Dally: DATA n short / ACK n (final) [1350 §6]
+    WaitData --> WaitData: duplicate DATA n-1 / may resend ACK n-1 [1350 §2; 1123 §4.2.3.1]
+    WaitData --> WaitData: timeout, retries left / may resend ACK n-1 [1350 §2; 1123 §4.2.3.1]
+
+    state "Dally (final ACK sent)" as Dally
+    Dally --> Dally: final DATA again / resend final ACK [1350 §6]
+    Dally --> Completed: dally time ends, or at once (dally is encouraged, not required) [1350 §6]
+
+    %% ---- In every transfer state (shown once, for WaitAck; same for the others) ----
+    WaitAck --> WaitAck: packet from wrong TID / ERROR to that source, transfer undisturbed [1350 §4]
+    WaitAck --> Aborted: ERROR received [1350 §2, §7]
+    WaitAck --> Aborted: packet not explained by delay or duplication / ERROR [1350 §2]
+    WaitAck --> Aborted: local failure, e.g. disk / ERROR [1350 §2]
+    WaitAck --> GaveUp: timeout, no retries left [1350 §2, §7]
+    WaitData --> GaveUp: timeout, no retries left [1350 §2, §7]
+
+    state "Completed" as Completed
+    state "Aborted (error)" as Aborted
+    state "GaveUp (timed out; outcome may be unknown)" as GaveUp
+    Completed --> [*]
+    Aborted --> [*]
+    GaveUp --> [*]
+
+    note right of Idle
+        A new request is served on a fresh TID;
+        a duplicate request is not a new event
+        inside a running transfer.
+        The wrong-TID, ERROR-received, unexplained-packet
+        and local-failure arrows apply in every transfer
+        state, not only in WaitAck.
+    end note

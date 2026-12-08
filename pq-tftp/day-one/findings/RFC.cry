@@ -1,0 +1,10 @@
+// A property stated from the RFC, not from the model.  Run from this
+// directory: CRYPTOLPATH=.. cryptol RFC.cry
+
+module RFC where
+import ServerFSM
+
+// RFC 1123 4.2.3.1 / PQT-REQ-206: a duplicate ACK causes no action at all.
+prop_rfc_dup_ack_no_resend : Block -> Retries -> Bit
+prop_rfc_dup_ack_no_resend blk r =
+  (step (phaseWaitAck, modeRead, blk, r) evAckDuplicate).1 == actNoOp

@@ -1,0 +1,11 @@
+// Evaluates the day-one model's step over every reachable phase, each event, and
+// retries below and at the limit.  The source of serverfsm-model.mmd.
+// Run from this directory: CRYPTOLPATH=.. cryptol Enum.cry, then evaluate table.
+
+module Enum where
+import ServerFSM
+// For each reachable phase (with its mode), each event, and retries below / at the limit:
+starts : [6]State
+starts = [ (phaseIdle, modeNone, 1, 0), (phaseWaitAck, modeRead, 1, 0), (phaseWaitAck, modeRead, 1, 3)
+         , (phaseWaitData, modeWrite, 1, 0), (phaseWaitData, modeWrite, 1, 3), (phaseDone, modeRead, 1, 0) ]
+table = [ (s, e, step s e) | s <- starts, e <- [0 .. 8] ]

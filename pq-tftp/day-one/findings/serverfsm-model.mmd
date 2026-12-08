@@ -1,0 +1,36 @@
+---
+title: ServerFSM.cry (day-one model), as computed by Cryptol from step
+---
+stateDiagram-v2
+    direction LR
+
+    [*] --> Idle
+
+    Idle --> WaitAck: RRQ / SendData (blk=1, mode=read)
+    Idle --> WaitData: WRQ / SendAck (blk=1, mode=write)
+
+    state "WaitAck (read)" as WaitAck
+    WaitAck --> WaitAck: AckExpected / SendData (blk+1, r=0)
+    WaitAck --> WaitAck: AckDuplicate / Resend
+    WaitAck --> WaitAck: Timeout [r<3] / Resend (r+1)
+    WaitAck --> WaitAck: BadTID / SendError
+    WaitAck --> Error: Timeout [r=3] / SendError
+    WaitAck --> Done: Complete / Complete
+
+    state "WaitData (write)" as WaitData
+    WaitData --> WaitData: DataExpected / SendAck (blk+1, r=0)
+    WaitData --> WaitData: DataDuplicate / Resend
+    WaitData --> WaitData: Timeout [r<3] / Resend (r+1)
+    WaitData --> WaitData: BadTID / SendError
+    WaitData --> Error: Timeout [r=3] / SendError
+    WaitData --> Done: Complete / Complete
+
+    Done --> [*]
+    Error --> [*]
+
+    note right of Idle
+        All other events: NoOp, state unchanged.
+        In WaitAck/WaitData, every event not shown
+        (RRQ, WRQ, the other side's ACK/DATA) is also NoOp.
+        Done and Error ignore every event (NoOp).
+    end note
