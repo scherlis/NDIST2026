@@ -16,6 +16,9 @@ A first pass at the red team's task in [`../README.md`](../README.md): compare `
 | [`serverfsm-rfc.mmd`](serverfsm-rfc.mmd) | State diagram of a TFTP server drawn from RFC 1350 §§2, 4, 6, 7 and RFC 1123 §4.2.3 only, each arrow citing its section |
 | [`RFC.cry`](RFC.cry) | A property stated from RFC 1123 §4.2.3.1 rather than from the model.  Z3 refutes it |
 | [`Enum.cry`](Enum.cry) | Evaluates `step` over every phase and event; the source of the model diagram |
+| [`RFCServer.cry`](RFCServer.cry) | An executable server model written from RFC 1350 and RFC 1123 §4.2.3, with eleven properties from the RFC text |
+| [`Compare.cry`](Compare.cry) | Runs the day-one model and the RFC model side by side and classifies every difference |
+| [`rfc-vs-dayone.md`](rfc-vs-dayone.md) | What that comparison found, and what it says about each row of `comparison.md` |
 
 ## Running them
 

@@ -1,0 +1,150 @@
+// Differential comparison of the day-one model (../ServerFSM.cry, "D") with
+// the RFC-derived model (RFCServer.cry, "R").
+//
+// The models have different inputs: R takes packets, D takes pre-classified
+// events.  For each R state and packet, `toDay` picks the D event that best
+// fits it (a charitable reading of D), `absState` maps R's state onto D's, and
+// `cls` runs both machines and classifies the outcome.  Where no D event fits,
+// the case is "inexpressible": D cannot be wrong about it, only silent.
+//
+// Run from this directory: CRYPTOLPATH=.. cryptol Compare.cry
+
+module Compare where
+
+import ServerFSM as D
+import RFCServer as R
+
+// ---- Mapping R's state onto D's ------------------------------------------
+
+absPhase : R::Phase -> D::Phase
+absPhase p =
+  if p == R::phIdle then D::phaseIdle
+  else if (p == R::phSending) || (p == R::phSendingLast) then D::phaseWaitAck
+  else if p == R::phReceiving then D::phaseWaitData
+  else if (p == R::phDally) || (p == R::phCompleted) then D::phaseDone
+  else D::phaseError                                 // Aborted, GaveUp
+
+// D's block is 4 bits.  In a read it is the DATA outstanding, as in R.  In a
+// write it is the DATA expected next, where R keeps the last block ACKed.
+absState : R::State -> D::State
+absState s = (absPhase s.phase, s.mode, drop`{12} b, s.retries)
+  where b = if s.mode == R::modeWrite then s.blk + 1 else s.blk
+
+dActive : D::Phase -> Bit
+dActive p = (p == D::phaseWaitAck) || (p == D::phaseWaitData)
+
+// ---- Mapping R's inputs onto D's events ----------------------------------
+// Returns (expressible, event).
+
+toDay : R::State -> R::Event -> (Bit, D::Event)
+toDay s e =
+  if (k == R::kRRQ) || (k == R::kWRQ) then
+    if (s.phase == R::phIdle) && ~ e.granted then (False, 0)       // D has no refusal
+    else (True, if k == R::kRRQ then D::evRRQ else D::evWRQ)
+  else if k == R::kTimeout then (True, D::evTimeout)
+  else if (k == R::kERROR) && ~ e.tidOK then (True, D::evBadTID)
+  else if k == R::kERROR then (False, 0)                           // D has no received ERROR
+  else if k == R::kLocalFail then (False, 0)                       // D has no local failure
+  else if ~ e.tidOK then (True, D::evBadTID)
+  else if k == R::kACK then
+    if e.blk == s.blk then
+      (True, if s.phase == R::phSendingLast then D::evComplete else D::evAckExpected)
+    else if e.blk < s.blk then (True, D::evAckDuplicate)
+    else if (s.phase == R::phSending) || (s.phase == R::phSendingLast) then (False, 0)  // ACK for an unsent block
+    else (True, D::evAckExpected)                                  // ACK where none belongs
+  else // DATA
+    if e.blk == s.blk + 1 then
+      (True, if e.short && (s.phase == R::phReceiving) then D::evComplete else D::evDataExpected)
+    else if e.blk <= s.blk then (True, D::evDataDuplicate)
+    else if s.phase == R::phReceiving then (False, 0)              // DATA from the future
+    else (True, D::evDataExpected)                                 // DATA where none belongs
+  where k = e.kind
+
+// ---- Classification ------------------------------------------------------
+
+clsAgree, clsInexpressible, clsAction, clsState, clsGiveUp : [3]
+clsAgree         = 0
+clsInexpressible = 1
+clsAction        = 2   // the two models send different things
+clsState         = 3   // same action, different next state
+clsGiveUp        = 4   // retries exhausted: R gives up silently, D sends ERROR; RFC 1350 allows both
+
+cls : R::State -> R::Event -> [3]
+cls s e =
+  if ~ ok then clsInexpressible
+  else if (rs.phase == R::phGaveUp) && (ra == R::actNoOp)
+          && (dph == D::phaseError) && (da == D::actSendError) then clsGiveUp
+  else if ra != da then clsAction
+  else if same then clsAgree
+  else clsState
+  where
+    (ok, de)       = toDay s e
+    (rs, ra, _)    = R::step s e
+    ((dph, dm, db, dr), da) = D::step (absState s) de
+    (aph, am, ab, ar) = absState rs
+    same = if dActive dph || dActive aph
+             then (aph == dph) && (am == dm) && (ab == db) && (ar == dr)
+             else aph == dph
+
+// ---- Exhaustive table over representative states ------------------------
+
+st = R::st
+
+states : [22]R::State
+states =
+  [ R::initState
+  , st R::phSending R::modeRead 1 0,  st R::phSending R::modeRead 1 3
+  , st R::phSending R::modeRead 5 0,  st R::phSending R::modeRead 5 3
+  , st R::phSending R::modeRead 15 0, st R::phSending R::modeRead 15 3
+  , st R::phSendingLast R::modeRead 5 0, st R::phSendingLast R::modeRead 5 3
+  , st R::phReceiving R::modeWrite 0 0,  st R::phReceiving R::modeWrite 0 3
+  , st R::phReceiving R::modeWrite 5 0,  st R::phReceiving R::modeWrite 5 3
+  , st R::phReceiving R::modeWrite 14 0, st R::phReceiving R::modeWrite 14 3
+  , st R::phReceiving R::modeWrite 15 0, st R::phReceiving R::modeWrite 15 3
+  , st R::phDally R::modeWrite 5 0
+  , st R::phCompleted R::modeRead 5 0, st R::phAborted R::modeRead 5 0
+  , st R::phGaveUp R::modeRead 5 3,    st R::phDally R::modeWrite 15 0
+  ]
+
+// The packet's block, relative to the state's: 0 = blk-1, 1 = blk, 2 = blk+1, 3 = blk+2.
+events : R::State -> [224](R::Event, [2])
+events s =
+  [ ({ kind = k, blk = s.blk + zext d - 1, short = sh, tidOK = t, granted = g }, d)
+  | k <- [0 .. 6], d <- [0 .. 3], sh <- [False, True], t <- [True, False], g <- [True, False] ]
+
+// One row per case: R phase, retries, kind, relative block, short, tidOK,
+// granted, class, R action, D action, R next phase, D next phase, R blk.
+type Row = [13][16]
+rows : [22 * 224]Row
+rows = [ row s e d | s <- states, (e, d) <- events s ]
+
+row : R::State -> R::Event -> [2] -> Row
+row s e d =
+  [ zext s.phase, zext s.retries, zext e.kind, zext d, zext [e.short], zext [e.tidOK]
+  , zext [e.granted], zext (cls s e), zext ra, zext da, zext rs.phase, zext dph, s.blk ]
+  where
+    (_, de)     = toDay s e
+    (rs, ra, _) = R::step s e
+    ((dph, _, _, _), da) = D::step (absState s) de
+
+// ---- Symbolic checks over all 16-bit blocks and all retries --------------
+
+validR : R::State -> Bit
+validR s =
+  if s.phase == R::phIdle then s == R::initState
+  else if (s.phase == R::phSending) || (s.phase == R::phSendingLast) then s.mode == R::modeRead
+  else if (s.phase == R::phReceiving) || (s.phase == R::phDally) then s.mode == R::modeWrite
+  else True
+
+// Where both models can express a case, they agree (up to the permitted
+// give-up difference).  Expected to fail: the counterexample is a finding.
+property agree_where_expressible s e =
+  validR s ==> ((c == clsAgree) || (c == clsInexpressible) || (c == clsGiveUp))
+  where c = cls s e
+
+// The ordinary lock-step cases agree for every block number.
+property agree_expected_ack b r =
+  cls (st R::phSending R::modeRead b r) { kind = R::kACK, blk = b, short = False, tidOK = True, granted = True } == clsAgree
+
+property agree_expected_data b r =
+  cls (st R::phReceiving R::modeWrite b r) { kind = R::kDATA, blk = b + 1, short = False, tidOK = True, granted = True } == clsAgree

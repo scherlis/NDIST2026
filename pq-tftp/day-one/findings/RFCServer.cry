@@ -1,0 +1,239 @@
+// A TFTP server state machine derived from RFC 1350 (§§2, 4, 6, 7) with the
+// corrections of RFC 1123 §4.2.3.  Written from the RFC text, independently of
+// ../ServerFSM.cry, so that the two can be compared (Compare.cry).
+//
+// Scope, as in the day-one model: one transfer, server side, no options
+// (RFC 2347-2349), no timing (a timeout is an event), retry limit 3.
+//
+// Unlike the day-one model, the inputs are packets with their fields, not
+// pre-classified events: the model itself decides whether an ACK or DATA is
+// expected, a duplicate, an old delayed packet, or unexplainable.
+//
+// Run from this directory: CRYPTOLPATH=.. cryptol RFCServer.cry
+
+module RFCServer where
+
+(==>) : Bit -> Bit -> Bit
+p ==> q = ~p || q
+
+// ---- State ---------------------------------------------------------------
+
+type Phase   = [3]
+type Mode    = [2]
+type Block   = [16]          // RFC 1350 §5: block numbers are 2 bytes
+type Retries = [2]
+
+phIdle, phSending, phSendingLast, phReceiving, phDally, phCompleted, phAborted, phGaveUp : Phase
+phIdle        = 0   // listening on port 69
+phSending     = 1   // read: DATA blk sent, a full block, waiting for ACK blk
+phSendingLast = 2   // read: DATA blk sent, the short final block (§6)
+phReceiving   = 3   // write: ACK blk sent, waiting for DATA blk+1
+phDally       = 4   // write: final ACK blk sent; may resend it (§6)
+phCompleted   = 5
+phAborted     = 6   // ended by an ERROR, sent or received
+phGaveUp      = 7   // retransmissions exhausted; outcome may be unknown (§6)
+
+modeNone, modeRead, modeWrite : Mode
+modeNone  = 0
+modeRead  = 1
+modeWrite = 2
+
+type State = { phase : Phase, mode : Mode, blk : Block, retries : Retries }
+
+maxRetries : Retries
+maxRetries = 3
+
+initState : State
+initState = { phase = phIdle, mode = modeNone, blk = 0, retries = 0 }
+
+inTransfer : State -> Bit
+inTransfer s = (s.phase == phSending)  || (s.phase == phSendingLast)
+            || (s.phase == phReceiving) || (s.phase == phDally)
+
+// ---- Inputs --------------------------------------------------------------
+
+type Kind = [3]
+kRRQ, kWRQ, kDATA, kACK, kERROR, kTimeout, kLocalFail : Kind
+kRRQ       = 0
+kWRQ       = 1
+kDATA      = 2
+kACK       = 3
+kERROR     = 4
+kTimeout   = 5   // the retransmission (or, when dallying, the dally) timer fired
+kLocalFail = 6   // e.g. disk full, file unreadable (§2)
+
+// blk:     the packet's block number (DATA, ACK)
+// short:   DATA: payload < 512 bytes.  RRQ or ACK: the next block the server
+//          has to send is short (knowledge of the file, not of the packet)
+// tidOK:   the packet came from the transfer's peer TID (§4)
+// granted: RRQ/WRQ: the server can satisfy the request (§2: file found, access)
+type Event = { kind : Kind, blk : Block, short : Bit, tidOK : Bit, granted : Bit }
+
+// ---- Outputs -------------------------------------------------------------
+// Action codes are the day-one model's, so the two can be compared directly.
+
+type Action = [3]
+actNoOp, actSendData, actSendAck, actResend, actSendError, actComplete : Action
+actNoOp      = 0
+actSendData  = 1
+actSendAck   = 2
+actResend    = 3
+actSendError = 4
+actComplete  = 5
+
+// The block number carried by the packet sent, when one is sent.
+type Out = (State, Action, Block)
+
+// ---- The machine ---------------------------------------------------------
+
+step : State -> Event -> Out
+step s e =
+  if s.phase == phIdle then idle s e
+  else if ~ inTransfer s then (s, actNoOp, 0)                     // ended: ignore everything
+  // §4: a request goes to port 69, not to this transfer's TID; it is another connection.
+  else if (e.kind == kRRQ) || (e.kind == kWRQ) then (s, actNoOp, 0)
+  // §4: wrong source TID: ERROR to that source, transfer undisturbed.
+  else if ((e.kind == kDATA) || (e.kind == kACK) || (e.kind == kERROR)) && ~ e.tidOK
+    then (s, actSendError, 0)
+  // §§2, 7: an ERROR is not acknowledged or retransmitted, and ends the transfer.
+  // A dallying receiver has already completed (§6).
+  else if e.kind == kERROR then
+    if s.phase == phDally then ({ s | phase = phCompleted }, actNoOp, 0)
+    else ({ s | phase = phAborted }, actNoOp, 0)
+  // §2: losing a necessary resource ends the transfer with an ERROR.
+  else if e.kind == kLocalFail then ({ s | phase = phAborted }, actSendError, 0)
+  else if s.phase == phSending     then sending s e
+  else if s.phase == phSendingLast then sendingLast s e
+  else if s.phase == phReceiving   then receiving s e
+  else dally s e
+
+// §4: RRQ answered by DATA 1, WRQ by ACK 0, from a fresh TID; §§2, 7: a
+// request that cannot be satisfied is answered by ERROR and opens nothing.
+idle : State -> Event -> Out
+idle s e =
+  if e.kind == kRRQ then
+    if e.granted
+      then ({ phase = if e.short then phSendingLast else phSending
+            , mode = modeRead, blk = 1, retries = 0 }, actSendData, 1)
+      else (s, actSendError, 0)
+  else if e.kind == kWRQ then
+    if e.granted
+      then ({ phase = phReceiving, mode = modeWrite, blk = 0, retries = 0 }, actSendAck, 0)
+      else (s, actSendError, 0)
+  else (s, actNoOp, 0)
+
+// Timeout while a packet is outstanding: resend it (§2), up to the limit.
+// RFC 1350 requires no ERROR on giving up (§7: timeouts detect termination).
+timeout : State -> Out
+timeout s =
+  if s.retries < maxRetries
+    then ({ s | retries = s.retries + 1 }, actResend, s.blk)
+    else ({ s | phase = phGaveUp }, actNoOp, 0)
+
+// Read: DATA blk (full) is outstanding.
+sending : State -> Event -> Out
+sending s e =
+  if e.kind == kACK then
+    if e.blk == s.blk then                                         // §2: lock step
+      ({ s | phase = if e.short then phSendingLast else phSending
+           , blk = s.blk + 1, retries = 0 }, actSendData, s.blk + 1)
+    else if e.blk < s.blk then (s, actNoOp, 0)                     // 1123 §4.2.3.1: never resend on a duplicate ACK
+    else ({ s | phase = phAborted }, actSendError, 0)              // §2: ACK for a block not yet sent
+  else if e.kind == kDATA then ({ s | phase = phAborted }, actSendError, 0)  // §2: a reader never sends DATA
+  else if e.kind == kTimeout then timeout s
+  else (s, actNoOp, 0)
+
+// Read: the short final DATA blk is outstanding (§6).
+sendingLast : State -> Event -> Out
+sendingLast s e =
+  if e.kind == kACK then
+    if e.blk == s.blk then ({ s | phase = phCompleted }, actComplete, 0)   // §6
+    else if e.blk < s.blk then (s, actNoOp, 0)                     // 1123 §4.2.3.1
+    else ({ s | phase = phAborted }, actSendError, 0)
+  else if e.kind == kDATA then ({ s | phase = phAborted }, actSendError, 0)
+  else if e.kind == kTimeout then timeout s                        // §6: retransmit until ACKed or timed out
+  else (s, actNoOp, 0)
+
+// Write: ACK blk sent, DATA blk+1 expected.
+receiving : State -> Event -> Out
+receiving s e =
+  if e.kind == kDATA then
+    if e.blk == s.blk + 1 then
+      ({ s | phase = if e.short then phDally else phReceiving      // §6: short DATA is the last
+           , blk = e.blk, retries = 0 }, actSendAck, e.blk)
+    else if e.blk == s.blk then (s, actResend, s.blk)              // duplicate: may re-ACK (1123 §4.2.3.1)
+    else if e.blk < s.blk then (s, actNoOp, 0)                     // old, delayed
+    else ({ s | phase = phAborted }, actSendError, 0)              // §2: DATA from the future
+  else if e.kind == kACK then ({ s | phase = phAborted }, actSendError, 0)   // §2: a writer never sends ACK
+  else if e.kind == kTimeout then timeout s                        // §2: the receiver may resend its ACK
+  else (s, actNoOp, 0)
+
+// Write: the final ACK blk has been sent.  §6: dallying is encouraged.
+dally : State -> Event -> Out
+dally s e =
+  if (e.kind == kDATA) && (e.blk == s.blk) then (s, actResend, s.blk)  // §6: final ACK was lost
+  else if e.kind == kTimeout then ({ s | phase = phCompleted }, actComplete, 0)
+  else (s, actNoOp, 0)
+
+// ---- Properties stated from the RFC text ---------------------------------
+// Proving these against this model is as circular as the day-one proofs: the
+// same reader wrote both.  Their use is in Compare.cry, against another model.
+
+acked : Block -> Event
+acked n = { kind = kACK, blk = n, short = False, tidOK = True, granted = True }
+
+data : Block -> Bit -> Event
+data n sh = { kind = kDATA, blk = n, short = sh, tidOK = True, granted = True }
+
+st : Phase -> Mode -> Block -> Retries -> State
+st p m b r = { phase = p, mode = m, blk = b, retries = r }
+
+// 1350 §4: RRQ answered with DATA block 1.
+property rfc_rrq_data1 sh =
+  step initState { kind = kRRQ, blk = 0, short = sh, tidOK = True, granted = True }
+    == ( st (if sh then phSendingLast else phSending) modeRead 1 0, actSendData, 1)
+
+// 1350 §4: WRQ answered with ACK block 0.
+property rfc_wrq_ack0 =
+  (step initState { kind = kWRQ, blk = 0, short = False, tidOK = True, granted = True }).2 == 0
+
+// 1350 §§2, 7: a request that cannot be granted gets an ERROR and opens no transfer.
+property rfc_refused k =
+  ((k == kRRQ) || (k == kWRQ)) ==> ((o.0.phase == phIdle) && (o.1 == actSendError))
+  where o = step initState { kind = k, blk = 0, short = False, tidOK = True, granted = False }
+
+// 1123 §4.2.3.1: a duplicate ACK causes no action at all.
+property rfc_dup_ack_no_action b r n =
+  (n < b) ==> (step (st phSending modeRead b r) (acked n) == (st phSending modeRead b r, actNoOp, 0))
+
+// 1350 §6: only the ACK of the short final block completes a read.
+property rfc_read_needs_short_block b r e =
+  ((step (st phSending modeRead b r) e).0.phase != phCompleted)
+
+// 1350 §6: a short DATA ends a write; the server ACKs it and may dally.
+property rfc_short_data_final b r =
+  step (st phReceiving modeWrite b r) (data (b + 1) True)
+    == (st phDally modeWrite (b + 1) 0, actSendAck, b + 1)
+
+// 1350 §6: while dallying, a repeated final DATA is ACKed again.
+property rfc_dally_reack b =
+  (step (st phDally modeWrite b 0) (data b True)).1 == actResend
+
+// 1350 §4: a packet from a wrong TID gets an ERROR and leaves the transfer as it was.
+property rfc_bad_tid p m b r k n =
+  (inTransfer (st p m b r) && ((k == kDATA) || (k == kACK) || (k == kERROR))) ==>
+    (step (st p m b r) { kind = k, blk = n, short = False, tidOK = False, granted = True }
+       == (st p m b r, actSendError, 0))
+
+// 1350 §§2, 7: an ERROR from the peer ends the transfer; nothing is sent back.
+property rfc_error_ends p m b r =
+  (inTransfer (st p m b r) && (p != phDally)) ==> ((o.0.phase == phAborted) && (o.1 == actNoOp))
+  where o = step (st p m b r) { kind = kERROR, blk = 0, short = False, tidOK = True, granted = True }
+
+// 1350 §2: a packet no delay or duplication explains (an ACK for an unsent block) ends the transfer.
+property rfc_unexplained_ack b r n =
+  (n > b) ==> ((step (st phSending modeRead b r) (acked n)).0.phase == phAborted)
+
+// 1350 §§2, 4: the receiver does not advance on a duplicate DATA.
+property rfc_dup_data_no_advance b r =
+  (step (st phReceiving modeWrite b r) (data b False)).0.blk == b
