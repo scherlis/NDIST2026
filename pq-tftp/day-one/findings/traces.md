@@ -7,6 +7,8 @@
 
 ---
 
+> **Update.**  `run-traces.py` now also runs the ICD model, which agrees with all 12 traces: see [`icd-model.md`](icd-model.md).
+
 The traces in [`../../traces/corpus/`](../../traces/corpus/) were written by the exercise's authors against the ICD, independently of either model and of the comparisons in this folder.  They are the first check here that does not rest on one reader's reading of the RFCs.
 
 `run-traces.py` translates each trace into model inputs, runs both models through [`TraceRun.cry`](TraceRun.cry), and compares what each sends and how each ends with what the trace requires.  Its docstring lists every judgment the translation makes.

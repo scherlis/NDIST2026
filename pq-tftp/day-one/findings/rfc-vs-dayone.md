@@ -7,6 +7,8 @@
 
 ---
 
+> **Update.**  The ICD settles rows 8 and 14 the other way: D-F1-2 ignores a well-formed packet that no state expects, where this table read RFC 1350 §2 as ending the transfer.  By the ICD, the day-one model's handling of those packets is right.  See [`icd-model.md`](icd-model.md).
+
 Three steps, each checking the one before:
 
 1. [`RFCServer.cry`](RFCServer.cry): an executable server model written from RFC 1350 and RFC 1123 §4.2.3.  Its inputs are packets (kind, block number, short or full, source TID, request granted), so the model itself decides what is expected, a duplicate, an old delayed packet, or unexplainable.  Eleven properties stated from the RFC text all prove against it, which is as circular as the day-one proofs: one reader wrote both.

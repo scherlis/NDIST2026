@@ -16,6 +16,8 @@ otherwise.  **Missing** means the RFC has a state or transition the model has
 no way to express.  **Abstracted** means the model simplifies without
 contradicting the RFC.  **Matches** means they agree.
 
+> **Update.**  The ICD settles rows 8 and 14 the other way: D-F1-2 ignores a well-formed packet that no state expects, where this table read RFC 1350 §2 as ending the transfer.  By the ICD, the day-one model's handling of those packets is right.  See [`icd-model.md`](icd-model.md).
+
 ## States
 
 | RFC state | Model state | Verdict |

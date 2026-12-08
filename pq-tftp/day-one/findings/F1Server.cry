@@ -1,0 +1,350 @@
+// The F1 transfer machine, server side (responder), for transfers without
+// options, in two profiles:
+//
+//   rfc       RFC 1350 with RFC 1123 §4.2: behaves exactly as RFCServer.cry
+//             (proved below, rfc_profile_is_RFCServer).
+//   icd rmax  The ICD: 03-requirements.md PQT-REQ-201..216 and 06-design.md
+//             D-F1-1..5, D-F1-8, with retransmit_max = rmax (PQT-PAR-06).
+//
+// Each place the ICD departs from the RFCs is one field of Profile, so every
+// difference between the two is named and cited, not buried in the machine.
+//
+// Not modelled: options and OACK (D-F1-7), timer durations and backoff
+// (D-F1-3), the size ceiling tsize_max (D-F1-8), CANCEL, and the C API's
+// two-call fetch (REQUEST_DATA then DATA_READY), which run-traces.py folds
+// into one step.
+//
+// Run from this directory: CRYPTOLPATH=.. cryptol F1Server.cry
+
+module F1Server where
+
+import RFCServer as R
+
+infixr 1 ==>
+(==>) : Bit -> Bit -> Bit
+p ==> q = ~p || q
+
+// ---- Profiles ------------------------------------------------------------
+
+type Profile =
+  { retryMax         : [8]  // PQT-PAR-06: retransmissions per packet
+  , abandonError     : Bit  // PQT-REQ-208: send ERROR 0 when retransmissions run out
+  , octetOnly        : Bit  // D-F1-4 check 3: refuse every mode but octet
+  , ignoreUnexpected : Bit  // D-F1-1/D-F1-2: a packet no row names is ignored, not an abort
+  , blockCeiling     : Bit  // PQT-REQ-211, D-F1-8: no block 65536; ERROR 3 instead of wrapping
+  }
+
+rfc : Profile
+rfc = { retryMax = 3, abandonError = False, octetOnly = False
+      , ignoreUnexpected = False, blockCeiling = False }
+
+icd : [8] -> Profile
+icd rmax = { retryMax = rmax, abandonError = True, octetOnly = True
+           , ignoreUnexpected = True, blockCeiling = True }
+
+icdRef : Profile
+icdRef = icd 5                                  // PQT-PAR-06 reference value
+
+// ---- State ---------------------------------------------------------------
+// Phases as in RFCServer.cry.  In 06-design.md terms: Sending = SENT(blk),
+// SendingLast = SENT(blk) with final(blk), Receiving = RECV(blk + 1),
+// Dally = DALLY(blk), and the last three are ENDED with their outcome.
+
+type Phase   = [3]
+type Mode    = [2]
+type Block   = [16]
+type Retries = [8]
+
+phIdle, phSending, phSendingLast, phReceiving, phDally, phCompleted, phAborted, phGaveUp : Phase
+phIdle = 0; phSending = 1; phSendingLast = 2; phReceiving = 3
+phDally = 4; phCompleted = 5; phAborted = 6; phGaveUp = 7
+
+modeNone, modeRead, modeWrite : Mode
+modeNone = 0; modeRead = 1; modeWrite = 2
+
+type State = { phase : Phase, mode : Mode, blk : Block, retries : Retries }
+
+initState : State
+initState = { phase = phIdle, mode = modeNone, blk = 0, retries = 0 }
+
+inTransfer : State -> Bit
+inTransfer s = (s.phase == phSending) || (s.phase == phSendingLast)
+            || (s.phase == phReceiving) || (s.phase == phDally)
+
+ended : State -> Bit
+ended s = s.phase >= phCompleted
+
+// ---- Inputs --------------------------------------------------------------
+
+type Kind = [3]
+kRRQ, kWRQ, kDATA, kACK, kERROR, kTimeout, kLocalFail, kMalformed : Kind
+kRRQ = 0; kWRQ = 1; kDATA = 2; kACK = 3; kERROR = 4
+kTimeout = 5      // the armed timer: retransmission, or the dally timer
+kLocalFail = 6    // SOURCE_ERROR or SINK_ERROR from the driver, with its code
+kMalformed = 7    // a datagram that did not decode
+
+type TMode = [2]  // the request's transfer mode
+tmOctet, tmNetascii, tmMail, tmOther : TMode
+tmOctet = 0; tmNetascii = 1; tmMail = 2; tmOther = 3
+
+type Code = [4]   // an ERROR code, 0 to 8
+
+// blk:   DATA or ACK block number
+// short: DATA: payload shorter than the block size.  RRQ or ACK: the next
+//        block the server has to send is short (from the file)
+// tidOK: the datagram came from the bound peer
+// mode:  RRQ, WRQ: the requested mode
+// code:  RRQ, WRQ: 0 if the file facts allow it, else the refusal code of
+//        D-F1-4 checks 5-8 (1 missing, 2 outside the root, 3 too large,
+//        6 WRQ for an existing file).  kLocalFail: the driver's code.
+type Event = { kind : Kind, blk : Block, short : Bit, tidOK : Bit, mode : TMode, code : Code }
+
+// ---- Outputs -------------------------------------------------------------
+
+type Action = [3]
+actNoOp, actSendData, actSendAck, actResend, actSendError, actComplete : Action
+actNoOp = 0; actSendData = 1; actSendAck = 2; actResend = 3; actSendError = 4; actComplete = 5
+
+// Next state, action, block of the DATA or ACK sent, code of the ERROR sent.
+type Out = (State, Action, Block, Code)
+
+nothing : State -> Out
+nothing s = (s, actNoOp, 0, 0)
+
+errorEnd : State -> Phase -> Code -> Out
+errorEnd s p c = ({ s | phase = p }, actSendError, 0, c)
+
+// ---- The machine ---------------------------------------------------------
+
+step : Profile -> State -> Event -> Out
+step p s e =
+  if s.phase == phIdle then idle p s e
+  else if ended s then nothing s                                   // D-F1-2: ENDED ignores everything
+  else if (e.kind == kRRQ) || (e.kind == kWRQ) then nothing s      // port 69; PQT-REQ-216
+  // PQT-REQ-202, D-F1-5: a datagram from a foreign TID, malformed or not: ERROR 5, nothing changes.
+  else if ((e.kind == kDATA) || (e.kind == kACK) || (e.kind == kERROR) || (e.kind == kMalformed))
+          && ~ e.tidOK then (s, actSendError, 0, 5)
+  // PQT-REQ-204: an ERROR from the peer ends the transfer and sends nothing; completed while dallying.
+  else if e.kind == kERROR then
+    ({ s | phase = if s.phase == phDally then phCompleted else phAborted }, actNoOp, 0, 0)
+  // PQT-REQ-215, D-F1-1: a driver failure sends the driver's code and ends aborted, in DALLY too.
+  else if e.kind == kLocalFail then errorEnd s phAborted e.code
+  // D-F1-2: a malformed datagram from the peer ends the transfer with ERROR 4; ignored in DALLY.
+  else if e.kind == kMalformed then
+    if s.phase == phDally then nothing s else errorEnd s phAborted 4
+  else if s.phase == phSending     then sending p s e
+  else if s.phase == phSendingLast then sendingLast p s e
+  else if s.phase == phReceiving   then receiving p s e
+  else dally s e
+
+// D-F1-4: the mode is checked before the file facts.  RFC 1123 §4.2.2.1:
+// netascii and octet MUST be supported, mail SHOULD NOT.
+modeOK : Profile -> TMode -> Bit
+modeOK p m = if p.octetOnly then m == tmOctet else (m == tmOctet) || (m == tmNetascii)
+
+idle : Profile -> State -> Event -> Out
+idle p s e =
+  if (e.kind == kRRQ) || (e.kind == kWRQ) then
+    if ~ modeOK p e.mode then (s, actSendError, 0, 4)               // D-F1-5: mode refused, ERROR 4
+    else if e.code != 0 then (s, actSendError, 0, e.code)          // D-F1-4 checks 5-8
+    else if e.kind == kRRQ then
+      ({ phase = if e.short then phSendingLast else phSending
+       , mode = modeRead, blk = 1, retries = 0 }, actSendData, 1, 0)
+    else ({ phase = phReceiving, mode = modeWrite, blk = 0, retries = 0 }, actSendAck, 0, 0)  // PQT-REQ-203
+  else nothing s
+
+// D-F1-1, D-F1-3: resend while retransmissions are left; then give up.
+// PQT-REQ-208, 212: the ICD sends ERROR 0 and ends abandoned.
+timeout : Profile -> State -> Out
+timeout p s =
+  if s.retries < p.retryMax then ({ s | retries = s.retries + 1 }, actResend, s.blk, 0)
+  else if p.abandonError then errorEnd s phGaveUp 0
+  else ({ s | phase = phGaveUp }, actNoOp, 0, 0)
+
+// SENT(blk), not final.
+sending : Profile -> State -> Event -> Out
+sending p s e =
+  if e.kind == kACK then
+    if e.blk == s.blk then
+      if p.blockCeiling && (s.blk + 1 == 65535) && ~ e.short
+        then errorEnd s phAborted 3                                // D-F1-8: block 65535 would be full
+        else ({ s | phase = if e.short then phSendingLast else phSending
+                  , blk = s.blk + 1, retries = 0 }, actSendData, s.blk + 1, 0)
+    else if p.ignoreUnexpected then nothing s                      // D-F1-1: ACK m != n, past or future
+    else if e.blk < s.blk then nothing s                           // RFC 1123 §4.2.3.1
+    else errorEnd s phAborted 4                                    // RFC 1350 §2: unexplainable
+  else if e.kind == kDATA then
+    if p.ignoreUnexpected then nothing s else errorEnd s phAborted 4   // D-F1-2 / RFC 1350 §2
+  else if e.kind == kTimeout then timeout p s
+  else nothing s
+
+// SENT(blk), final(blk).
+sendingLast : Profile -> State -> Event -> Out
+sendingLast p s e =
+  if e.kind == kACK then
+    if e.blk == s.blk then ({ s | phase = phCompleted }, actComplete, 0, 0)
+    else if p.ignoreUnexpected then nothing s
+    else if e.blk < s.blk then nothing s
+    else errorEnd s phAborted 4
+  else if e.kind == kDATA then
+    if p.ignoreUnexpected then nothing s else errorEnd s phAborted 4
+  else if e.kind == kTimeout then timeout p s
+  else nothing s
+
+// RECV(blk + 1): ACK blk was the last sent.
+receiving : Profile -> State -> Event -> Out
+receiving p s e =
+  if e.kind == kDATA then
+    if e.blk == s.blk + 1 then
+      if p.blockCeiling && (e.blk == 65535) && ~ e.short
+        then errorEnd s phAborted 3                                // D-F1-8: a full block 65535
+        else ({ s | phase = if e.short then phDally else phReceiving
+                  , blk = e.blk, retries = 0 }, actSendAck, e.blk, 0)
+    else if p.ignoreUnexpected then
+      if (e.blk == s.blk) && (s.blk >= 1) then (s, actResend, s.blk, 0)  // D-F1-1: RECV(n), n >= 2, DATA n-1
+      else nothing s                                                     // D-F1-1: any other m
+    else if e.blk == s.blk then (s, actResend, s.blk, 0)           // RFC 1123 §4.2.3.1: may re-ACK
+    else if e.blk < s.blk then nothing s
+    else errorEnd s phAborted 4
+  else if e.kind == kACK then
+    if p.ignoreUnexpected then nothing s else errorEnd s phAborted 4    // D-F1-2 / RFC 1350 §2
+  else if e.kind == kTimeout then timeout p s
+  else nothing s
+
+// DALLY(blk): the same in both profiles.
+dally : State -> Event -> Out
+dally s e =
+  if (e.kind == kDATA) && (e.blk == s.blk) then (s, actResend, s.blk, 0)    // PQT-SC-209.1
+  else if e.kind == kTimeout then ({ s | phase = phCompleted }, actComplete, 0, 0)  // PQT-SC-209.2
+  else nothing s                                                   // D-F1-1: any other packet
+
+// ---- The rfc profile is RFCServer.cry ------------------------------------
+
+toR : State -> R::State
+toR s = { phase = s.phase, mode = s.mode, blk = s.blk, retries = drop`{6} s.retries }
+
+fromR : R::State -> State
+fromR s = { phase = s.phase, mode = s.mode, blk = s.blk, retries = zext s.retries }
+
+eventR : Event -> R::Event
+eventR e = { kind = e.kind, blk = e.blk, short = e.short, tidOK = e.tidOK
+           , granted = (e.code == 0) && modeOK rfc e.mode }
+
+// For every state RFCServer can be in and every input it has (all kinds but
+// kMalformed), the rfc profile does exactly what RFCServer does.
+property rfc_profile_is_RFCServer (s : R::State) (e : Event) =
+  (e.kind != kMalformed) ==> ((o.0 == fromR r.0) && (o.1 == r.1) && (o.2 == r.2))
+  where o = step rfc (fromR s) e
+        r = R::step s (eventR e)
+
+// ---- ICD properties, each from a criterion of 03-requirements.md ---------
+// Stated from the ICD's text, for every block number and retry count.
+
+st : Phase -> Mode -> Block -> Retries -> State
+st ph m b r = { phase = ph, mode = m, blk = b, retries = r }
+
+pkt : Kind -> Block -> Bit -> Event
+pkt k b sh = { kind = k, blk = b, short = sh, tidOK = True, mode = tmOctet, code = 0 }
+
+// PQT-SC-203.1: an option-free WRQ is answered by ACK 0.
+property icd_sc_203_1 =
+  step icdRef initState (pkt kWRQ 0 False) == (st phReceiving modeWrite 0 0, actSendAck, 0, 0)
+
+// D-F1-4 check 3, D-F1-5: any mode but octet is refused with ERROR 4 and starts nothing.
+property icd_mode_refused k m =
+  (((k == kRRQ) || (k == kWRQ)) && (m != tmOctet)) ==>
+    (step icdRef initState { kind = k, blk = 0, short = False, tidOK = True, mode = m, code = 0 }
+       == (initState, actSendError, 0, 4))
+
+// PQT-SC-206.1: a duplicate ACK (any ACK m != n) produces no SEND and no state change.
+property icd_sc_206_1 b r m sh =
+  (m != b) ==> (step icdRef (st phSending modeRead b r) (pkt kACK m sh) == nothing (st phSending modeRead b r))
+
+// PQT-SC-207.1: a duplicate DATA elicits the previous ACK again and changes nothing.
+property icd_sc_207_1 b r sh =
+  (b >= 1) ==> (step icdRef (st phReceiving modeWrite b r) (pkt kDATA b sh)
+                  == (st phReceiving modeWrite b r, actResend, b, 0))
+
+// PQT-SC-208.2, PQT-SC-212.2: exhaustion sends ERROR 0 and ends abandoned, never aborted.
+property icd_sc_208_2 rmax ph b =
+  ((ph == phSending) || (ph == phSendingLast) || (ph == phReceiving)) ==>
+    (step (icd rmax) (st ph modeRead b rmax) (pkt kTimeout 0 False)
+       == (st phGaveUp modeRead b rmax, actSendError, 0, 0))
+
+// PQT-SC-208.3: the bound is a parameter: with retries left, a timeout resends.
+property icd_sc_208_3 rmax ph b r =
+  (((ph == phSending) || (ph == phReceiving)) && (r < rmax)) ==>
+    ((step (icd rmax) (st ph modeRead b r) (pkt kTimeout 0 False)).1 == actResend)
+
+// PQT-SC-209.1, 209.2: in the dally a repeated final DATA is ACKed again, and the timer completes.
+property icd_sc_209_1 b sh = (step icdRef (st phDally modeWrite b 0) (pkt kDATA b sh)).1 == actResend
+property icd_sc_209_2 b = (step icdRef (st phDally modeWrite b 0) (pkt kTimeout 0 False)).0.phase == phCompleted
+
+// PQT-SC-209.3: a storage failure while dallying sends ERROR 3 and ends aborted.
+property icd_sc_209_3 b =
+  step icdRef (st phDally modeWrite b 0) { kind = kLocalFail, blk = 0, short = False, tidOK = True, mode = 0, code = 3 }
+    == (st phAborted modeWrite b 0, actSendError, 0, 3)
+
+// PQT-SC-204.1: an ERROR from the peer sends nothing and ends aborted, or completed while dallying.
+property icd_sc_204_1 ph m b r =
+  inTransfer (st ph m b r) ==>
+    ((o.1 == actNoOp) && (o.0.phase == (if ph == phDally then phCompleted else phAborted)))
+  where o = step icdRef (st ph m b r) (pkt kERROR 0 False)
+
+// PQT-SC-202.2: a foreign datagram gets ERROR 5 and leaves the state unchanged.
+property icd_sc_202_2 ph m b r k n =
+  (inTransfer (st ph m b r) && ((k == kDATA) || (k == kACK) || (k == kERROR) || (k == kMalformed))) ==>
+    (step icdRef (st ph m b r) { kind = k, blk = n, short = False, tidOK = False, mode = 0, code = 0 }
+       == (st ph m b r, actSendError, 0, 5))
+
+// D-F1-2: a packet no row names is ignored: DATA at a sender, ACK at a receiver.
+property icd_d_f1_2 b r n sh =
+     (step icdRef (st phSending modeRead b r) (pkt kDATA n sh) == nothing (st phSending modeRead b r))
+  && (step icdRef (st phReceiving modeWrite b r) (pkt kACK n sh) == nothing (st phReceiving modeWrite b r))
+
+// The states the ICD machine can reach.  A read's outstanding block is never
+// 0, and only the final block may be 65535; a write has acknowledged at most
+// block 65534 unless it is dallying.  The last two are the block ceiling of
+// PQT-REQ-211 at work: a full block 65535 is never sent or acknowledged.
+// icd_valid_inductive shows that no step leaves these states; initState is
+// one of them; so every reachable state is valid.
+valid : State -> Bit
+valid s =
+  if s.phase == phIdle then s == initState
+  else if s.phase == phSending     then (s.mode == modeRead) && (s.blk >= 1) && (s.blk <= 65534)
+  else if s.phase == phSendingLast then (s.mode == modeRead) && (s.blk >= 1)
+  else if s.phase == phReceiving   then (s.mode == modeWrite) && (s.blk <= 65534)
+  else if s.phase == phDally       then s.mode == modeWrite
+  else True
+
+property icd_valid_init = valid initState
+property icd_valid_inductive rmax (s : State) e = valid s ==> valid (step (icd rmax) s e).0
+
+// PQT-SC-211.1: no DATA or ACK is sent with a block number reached by wrapping:
+// DATA never carries block 0, and ACK 0 is only the answer to a WRQ or its resend.
+property icd_sc_211_1 (s : State) e =
+  valid s ==> ((sendsData ==> (o.2 != 0)) && ((sendsAck && (o.2 == 0)) ==> ackZeroOK))
+  where
+    o         = step icdRef s e
+    sendsData = (o.1 == actSendData) || ((o.1 == actResend) && (s.mode == modeRead))
+    sendsAck  = (o.1 == actSendAck)  || ((o.1 == actResend) && (s.mode == modeWrite))
+    ackZeroOK = (s.phase == phIdle) || (s.blk == 0)
+
+// PQT-SC-212.1: once ended, nothing is sent and nothing changes.
+property icd_sc_212_1 (s : State) e = ended s ==> (step icdRef s e == nothing s)
+
+// ---- A property over runs, not single steps ------------------------------
+// PQT-REQ-210 and PQT-SC-212.1 over every sequence of 5 inputs from the start:
+// the DATA blocks sent never skip ahead of the ACKs received, and once the
+// transfer has ended, nothing more is sent.
+
+run : {n} (fin n) => Profile -> [n]Event -> [n]Out
+run p es = outs
+  where outs = [ step p s e | s <- ss | e <- es ]
+        ss   = [initState] # [ o.0 | o <- outs ]
+
+property icd_run_lockstep (es : [5]Event) =
+  and [ ((o.1 == actSendData) ==> ((o.2 == 1) || ((e.kind == kACK) && (o.2 == e.blk + 1))))
+        && (ended s ==> (o.1 == actNoOp))
+      | o <- outs | e <- es | s <- [initState] # [ x.0 | x <- outs ] ]
+  where outs = run icdRef es

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the F1 responder traces against RFCServer.cry and ServerFSM.cry.
+"""Run the F1 responder traces against RFCServer.cry, F1Server.cry (ICD profile) and ServerFSM.cry.
 
 Usage, from this directory:  python3 run-traces.py   (needs cryptol on PATH)
 
@@ -31,15 +31,43 @@ CORPUS = os.path.join(HERE, '..', '..', 'traces', 'corpus')
 BLK = 512
 
 K = {'RRQ': 0, 'WRQ': 1, 'DATA': 2, 'ACK': 3, 'ERROR': 4, 'TIMEOUT': 5, 'LOCALFAIL': 6}
+MODES = {'octet': 0, 'netascii': 1, 'mail': 2}
 A = ['NoOp', 'SendData', 'SendAck', 'Resend', 'SendError', 'Complete']
 RPH = ['Idle', 'Sending', 'SendingLast', 'Receiving', 'Dally', 'Completed', 'Aborted', 'GaveUp']
 DPH = ['Idle', 'WaitAck', 'WaitData', 'Done', 'Error']
 
 
-def ev(kind, blk=0, short=False, tid=True, granted=True):
-    b = lambda x: 'True' if x else 'False'
-    return (f'{{kind = {K[kind]}, blk = {blk % 65536}, short = {b(short)}, '
-            f'tidOK = {b(tid)}, granted = {b(granted)}}}')
+def ev(kind, blk=0, short=False, tid=True, granted=True, mode=0, code=0):
+    """One model input, in a neutral form; encR and encF write it for each model."""
+    return dict(kind=K[kind], blk=blk % 65536, short=short, tid=tid, granted=granted, mode=mode, code=code)
+
+
+B = lambda x: 'True' if x else 'False'
+
+
+def encR(a):
+    """For RFCServer.cry (and, through Compare.cry, the day-one model)."""
+    return (f"{{kind = {a['kind']}, blk = {a['blk']}, short = {B(a['short'])}, "
+            f"tidOK = {B(a['tid'])}, granted = {B(a['granted'])}}}")
+
+
+def encF(a):
+    """For F1Server.cry: the requested mode and the refusal or driver code."""
+    return (f"{{kind = {a['kind']}, blk = {a['blk']}, short = {B(a['short'])}, "
+            f"tidOK = {B(a['tid'])}, mode = {a['mode']}, code = {a['code']}}}")
+
+
+def refusal(op, facts):
+    """D-F1-4 checks 5 to 8, from the request's facts: 0 if they allow it."""
+    if not facts.get('file_permitted'):
+        return 2
+    if op == 'RRQ':
+        if not facts.get('file_exists'):
+            return 1
+        if facts.get('file_size', 0) > min(67108864, 65535 * BLK - 1):
+            return 3
+        return 0
+    return 6 if facts.get('file_exists') else 0
 
 
 def in_scope(t):
@@ -89,8 +117,8 @@ def translate(t):
         e = i_['event']
         stale = e == 'TIMER' and not (i_['generation'] == armed and not cancelled)
         if pending and e != 'DATA_READY' and not stale:
-            kind, b, steps, _ = pending; pending = None
-            out.append((ev(kind, b), 'UNJUDGED', steps))
+            kind, b, steps, _, extra = pending; pending = None
+            out.append((ev(kind, b, **extra), 'UNJUDGED', steps))
         if e == 'REQUEST':
             p = i_['packet']; facts = i_.get('facts', {}); peer = i_['source']
             if p['op'] == 'RRQ':
@@ -99,25 +127,26 @@ def translate(t):
                 nblocks = facts.get('file_size', 0) // BLK + 1
             else:
                 ok = bool(facts.get('file_permitted'))
+            mode = MODES.get(p['mode'].lower(), 3); code = refusal(p['op'], facts)
             x = Expect(); x.add(outs); timers(outs)
             if p['op'] == 'RRQ' and ok and any(o['action'] == 'REQUEST_DATA' for o in outs):
-                pending = ('RRQ', 0, [i], x)
+                pending = ('RRQ', 0, [i], x, dict(mode=mode, code=code))
             else:
-                out.append((ev(p['op'], granted=ok), x, [i]))
+                out.append((ev(p['op'], granted=ok, mode=mode, code=code), x, [i]))
         elif e == 'DATA_READY':
             if status != 'OK':
                 out.append((None, 'refused by the C API' if outs == [] else 'refused, yet emits', [i]))
                 continue
-            kind, b, steps, x = pending; pending = None
+            kind, b, steps, x, extra = pending; pending = None
             x.add(outs); timers(outs)
             short = i_['data']['len'] < BLK
-            out.append((ev(kind, b, short=short), x, steps + [i]))
+            out.append((ev(kind, b, short=short, **extra), x, steps + [i]))
         elif e == 'PACKET':
             p = i_['packet']; tid = i_['source'] == peer
             x = Expect(); x.add(outs); timers(outs)
             if p['op'] == 'ACK' and tid and nblocks and p['block'] < nblocks and \
                any(o['action'] == 'REQUEST_DATA' for o in outs):
-                pending = ('ACK', p['block'], [i], x)
+                pending = ('ACK', p['block'], [i], x, {})
             elif p['op'] == 'DATA':
                 out.append((ev('DATA', p['block'], short=p['payload']['len'] < BLK, tid=tid), x, [i]))
             else:
@@ -131,11 +160,11 @@ def translate(t):
                 out.append((None, 'stale timer, no output' if outs == [] else 'stale timer, yet emits', [i]))
         elif e in ('SOURCE_ERROR', 'SINK_ERROR'):
             x = Expect(); x.add(outs); timers(outs)
-            out.append((ev('LOCALFAIL'), x, [i]))
+            out.append((ev('LOCALFAIL', code=i_.get('error_code', 0)), x, [i]))
         else:
             out.append((None, f'event {e} not modelled', [i]))
     if pending:
-        out.append((ev(pending[0], pending[1]), 'UNJUDGED', pending[2]))
+        out.append((ev(pending[0], pending[1], **pending[4]), 'UNJUDGED', pending[2]))
     return out
 
 
@@ -207,6 +236,15 @@ def judge_d(res, x):
     return True, ''
 
 
+def judge_f(res, x, last):
+    """The ICD model: as the RFC model, and the ERROR code too."""
+    ph, act, blk, code = res
+    ok, why = judge_r((ph, act, blk), x, last)
+    if ok and x.sends and x.sends[-1]['op'] == 'ERROR' and code != x.sends[-1].get('code', code):
+        return False, f"sends ERROR {code}, trace sends ERROR {x.sends[-1]['code']}"
+    return ok, why
+
+
 def main():
     traces = [json.load(open(f)) for f in sorted(glob.glob(os.path.join(CORPUS, 'pqt-tr-f1-*.json')))]
     scope = [t for t in traces if in_scope(t)]
@@ -215,13 +253,19 @@ def main():
     exprs = []
     for t, plan in plans:
         evs = [m for m, _, _ in plan if m]
-        exprs += [f'runR [{", ".join(evs)}]', f'runD [{", ".join(evs)}]']
+        rmax = t['setup']['config'].get('retransmit_max', 5)
+        exprs += [f'runR [{", ".join(map(encR, evs))}]',
+                  f'runF (F::icd {rmax}) [{", ".join(map(encF, evs))}]',
+                  f'runD [{", ".join(map(encR, evs))}]']
     results = run_cryptol(exprs)
     summary = []
+    mark = lambda ok, why: 'ok' if ok else ('--' if ok is None else 'DIFFERS: ' + why)
     for n, (t, plan) in enumerate(plans):
-        rr, dd = results[2 * n], results[2 * n + 1]
+        rr, ff, dd = results[3 * n], results[3 * n + 1], results[3 * n + 2]
         print(f"{t['id']}  {t['verdict']:6}  {t['title']}")
-        last, k, r_ok, d_ok, d_silent, compared = {}, 0, True, True, False, 0
+        print(f"   {'':12} {'RFC model':38} {'ICD model':38} day-one model")
+        last, k, compared = {}, 0, 0
+        ok = {'r': True, 'f': True, 'd': True}; d_silent = False
         for m, x, steps in plan:
             where = 'step ' + '+'.join(map(str, steps))
             if m is None:
@@ -233,23 +277,24 @@ def main():
                 continue
             compared += 1
             okr, whyr = judge_r(rr[k], x, last)
+            okf, whyf = judge_f(ff[k], x, last)
             okd, whyd = judge_d(dd[k], x)
-            r_ok &= okr
+            ok['r'] &= okr; ok['f'] &= okf
             if okd is None: d_silent = True
-            else: d_ok &= okd
+            else: ok['d'] &= okd
             for p in x.sends:
                 if p['op'] in ('DATA', 'ACK'): last[p['op']] = p['block']
-            mark = lambda ok, why: 'ok' if ok else ('--' if ok is None else 'DIFFERS: ' + why)
-            print(f'   {where:12} RFC model {mark(okr, whyr):40} day-one {mark(okd, whyd)}')
+            print(f'   {where:12} {mark(okr, whyr):38} {mark(okf, whyf):38} {mark(okd, whyd)}')
             k += 1
         acc = t['verdict'] == 'accept'
-        rv = 'not checked' if compared == 0 else ('agrees' if r_ok == acc else 'DISAGREES')
-        dv = 'cannot say' if d_silent and d_ok else ('agrees' if d_ok == acc else 'DISAGREES')
-        print(f'   => trace says {t["verdict"]}; RFC model {rv} with it; day-one model {dv}\n')
-        summary.append((t['id'], t['verdict'], rv, dv))
-    print('Summary')
-    for row in summary:
-        print('  ', *row)
+        v = lambda o: 'not checked' if compared == 0 else ('agrees' if o == acc else 'DISAGREES')
+        rv, fv = v(ok['r']), v(ok['f'])
+        dv = 'cannot say' if d_silent and ok['d'] else v(ok['d'])
+        print(f'   => trace says {t["verdict"]}; RFC model {rv}; ICD model {fv}; day-one model {dv}\n')
+        summary.append((t['id'], t['verdict'], rv, fv, dv))
+    print(f"Summary {'':18} {'RFC model':12} {'ICD model':12} day-one model")
+    for i, verdict, rv, fv, dv in summary:
+        print(f'   {i}  {verdict:6}  {rv:12} {fv:12} {dv}')
 
 
 if __name__ == '__main__':

@@ -2,6 +2,7 @@
 // run-traces.py, which translates the F1 traces into those inputs.
 //
 // runR: the RFC model's (phase, action, block sent) after each step.
+// runF: F1Server.cry under a profile, rfc or icd.
 // runD: the day-one model's (phase, action, expressible) after each step,
 //       its event chosen from the RFC model's state by Compare::toDay.
 
@@ -10,6 +11,7 @@ module TraceRun where
 import RFCServer as R
 import ServerFSM as D
 import Compare as C
+import F1Server as F
 
 runR : {n} (fin n) => [n]R::Event -> [n](R::Phase, R::Action, R::Block)
 runR es = [ (o.0.phase, o.1, o.2) | o <- outs ]
@@ -23,3 +25,8 @@ runD es = [ (o.0.0.0, o.0.1, o.1) | o <- outs ]
     outs = [ (D::step d (C::toDay r e).1, (C::toDay r e).0) | d <- ds | r <- rs | e <- es ]
     ds   = [D::initState] # [ o.0.0 | o <- outs ]
     rs   = [R::initState] # [ (R::step r e).0 | r <- rs | e <- es ]
+
+// runF: the F1Server model, under a profile: (phase, action, block sent, ERROR code sent).
+
+runF : {n} (fin n) => F::Profile -> [n]F::Event -> [n](F::Phase, F::Action, F::Block, F::Code)
+runF p es = [ (o.0.phase, o.1, o.2, o.3) | o <- F::run p es ]

@@ -21,6 +21,8 @@ A first pass at the red team's task in [`../README.md`](../README.md): compare `
 | [`rfc-vs-dayone.md`](rfc-vs-dayone.md) | What that comparison found, and what it says about each row of `comparison.md` |
 | [`traces.md`](traces.md) | Both models run against the 12 F1 traces in their scope: an independent check |
 | [`run-traces.py`](run-traces.py), [`TraceRun.cry`](TraceRun.cry) | The harness: `python3 run-traces.py`, with `cryptol` on the PATH |
+| [`F1Server.cry`](F1Server.cry) | The F1 server in two profiles, RFC and ICD, with properties from the ICD's criteria |
+| [`icd-model.md`](icd-model.md) | The ICD model: where the ICD departs from the RFCs, what is proved, and all 12 traces passing |
 
 ## Running them
 
